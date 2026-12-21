@@ -2,6 +2,7 @@ package raptorq
 
 import (
 	"fmt"
+	"math"
 
 	"github.com/xssnick/raptorq/internal/discmath"
 )
@@ -73,18 +74,31 @@ func buildParamsByRow() []raptorParams {
 // calcParams returns the shared params for dataSize together with K, the number
 // of source symbols. The returned params are immutable and shared by every
 // caller, so anything sized by the symbol size belongs to the caller.
-func (r *RaptorQ) calcParams(dataSize uint32) (*raptorParams, uint32, error) {
+//
+// dataSize is 64 bits wide: it may be the length of a slice past 4 GB, and
+// dataSize + symbolSz can pass 2^32 even when both fit in 32 bits.
+func (r *RaptorQ) calcParams(dataSize uint64) (*raptorParams, uint32, error) {
 	if r.symbolSz == 0 {
 		return nil, 0, fmt.Errorf("symbol size cannot be zero")
 	}
 
-	k := (dataSize + r.symbolSz - 1) / r.symbolSz
-	i := rawParamsIndex(k)
+	k := (dataSize + uint64(r.symbolSz) - 1) / uint64(r.symbolSz)
+	if k > math.MaxUint32 {
+		return nil, 0, fmt.Errorf("failed to calc params: %w", errKTooBig)
+	}
+	i := rawParamsIndex(uint32(k))
 	if i < 0 {
 		return nil, 0, fmt.Errorf("failed to calc params: %w", errKTooBig)
 	}
 
-	return &paramsByRow[i], k, nil
+	// the decoder and the solver address symbol rows as row*symbolSz in 32
+	// bits, L rows is the largest matrix of a block
+	p := &paramsByRow[i]
+	if uint64(p._L)*uint64(r.symbolSz) > math.MaxUint32 {
+		return nil, 0, fmt.Errorf("failed to calc params: %w", errBlockTooBig)
+	}
+
+	return p, uint32(k), nil
 }
 
 var degreeDistribution = [...]uint32{
@@ -166,21 +180,31 @@ func (r *encodingRow) Size() uint32 {
 	return r.d + r.d1
 }
 
+// encodeTo writes the cells of the row to cols from n on, the LT cells first
+// and the PI cells after them, and counts the LT cells in colCnt. It returns
+// the end of the LT cells, the end of the row and the XOR of the LT columns.
+//
 // b < W and a < W, so b+a < 2W and a conditional subtract equals % W;
 // the same holds for the b1/a1 walk over P1
-func (r *encodingRow) encode(aUpper *upperMatrixBuilder, ri uint32, p *raptorParams) {
+func (r *encodingRow) encodeTo(cols, colCnt []uint32, n uint32, p *raptorParams) (ltEnd, end, x uint32) {
 	w, p1, pp := p._W, p._P1, p._P
-	row := ri + p._S
 
 	b := r.b
-	aUpper.set(row, b)
+	cols[n] = b
+	n++
+	colCnt[b]++
+	x = b
 	for j := uint32(1); j < r.d; j++ {
 		b += r.a
 		if b >= w {
 			b -= w
 		}
-		aUpper.set(row, b)
+		cols[n] = b
+		n++
+		colCnt[b]++
+		x ^= b
 	}
+	ltEnd = n
 
 	b1 := r.b1
 	for b1 >= pp {
@@ -190,7 +214,8 @@ func (r *encodingRow) encode(aUpper *upperMatrixBuilder, ri uint32, p *raptorPar
 		}
 	}
 
-	aUpper.set(row, w+b1)
+	cols[n] = w + b1
+	n++
 	for j := uint32(1); j < r.d1; j++ {
 		b1 += r.a1
 		if b1 >= p1 {
@@ -202,16 +227,18 @@ func (r *encodingRow) encode(aUpper *upperMatrixBuilder, ri uint32, p *raptorPar
 				b1 -= p1
 			}
 		}
-		aUpper.set(row, w+b1)
+		cols[n] = w + b1
+		n++
 	}
+	return ltEnd, n, x
 }
 
-// encodeGen overwrites dst with the combination of relaxed rows, dst content is ignored
-func (r encodingRow) encodeGen(dst []byte, relaxed *discmath.MatrixGF256, p *raptorParams) {
-	w, p1, pp := p._W, p._P1, p._P
+// An encoding tuple has at most 30 LT and 3 PI entries.
+const maxEncodingDegree = 33
 
-	// d <= 30 and d1 <= 3, so the row list stays on the stack
-	var buf [33]uint32
+// columns lists the intermediate symbols selected by the tuple in buf.
+func (r encodingRow) columns(buf *[maxEncodingDegree]uint32, p *raptorParams) []uint32 {
+	w, p1, pp := p._W, p._P1, p._P
 	rows := buf[:0]
 
 	b := r.b
@@ -247,7 +274,13 @@ func (r encodingRow) encodeGen(dst []byte, relaxed *discmath.MatrixGF256, p *rap
 		rows = append(rows, w+b1)
 	}
 
-	discmath.OctVecAddRowsTo(dst, nil, relaxed, rows)
+	return rows
+}
+
+// encodeGen overwrites dst with the combination of relaxed rows.
+func (r encodingRow) encodeGen(dst []byte, relaxed *discmath.MatrixGF256, p *raptorParams) {
+	var buf [maxEncodingDegree]uint32
+	discmath.OctVecAddRowsTo(dst, nil, relaxed, r.columns(&buf, p))
 }
 
 func (p *raptorParams) genSymbol(relaxed *discmath.MatrixGF256, symbolSz, id uint32) []byte {

@@ -30,6 +30,9 @@ func octAddRows(dst, init []byte, m *MatrixGF256, idx []uint32) {
 func octMulAddRows(dst []byte, m *MatrixGF256, idx []uint32, muls []byte) {
 	n := len(dst)
 	blocks := n &^ 15
+	if !hasVectorMul {
+		blocks = 0 // use the scalar tail loop for the entire row
+	}
 	if blocks > 0 && len(idx) > 0 {
 		octMulAddRowsAsm(unsafe.SliceData(dst), unsafe.SliceData(m.Data), int(m.Cols), blocks,
 			unsafe.SliceData(idx), unsafe.SliceData(muls), len(idx))

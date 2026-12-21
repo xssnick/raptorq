@@ -83,7 +83,13 @@ func randRows(rnd *rand.Rand, rows, cols int) *MatrixGF256 {
 
 func TestOctVecAddRows(t *testing.T) {
 	rnd := rand.New(rand.NewSource(2))
-	lengths := []int{0, 1, 15, 16, 17, 100, 127, 128, 129, 250, 255, 256, 300, 768, 1400}
+	// Exercise full 256-byte blocks followed by 64-byte, 16-byte and
+	// scalar tails. TestAMD64Fallbacks repeats these cases without AVX2.
+	lengths := []int{
+		100, 127, 128, 129, 250, 255, 256, 257, 271, 272, 273, 300,
+		319, 320, 321, 383, 384, 385, 511, 512, 513, 527, 528, 529,
+		575, 576, 577, 767, 768, 769, 1400,
+	}
 	for n := 0; n <= 64; n++ {
 		lengths = append(lengths, n)
 	}
@@ -170,4 +176,20 @@ func TestOctVecAddRowsBounds(t *testing.T) {
 	view := &MatrixGF256{Rows: 4, Cols: 32, Data: m.Data[:3*32+16]}
 	OctVecAddRows(make([]byte, 16), view, []uint32{3})
 	mustPanic("truncated view", func() { OctVecAddRows(make([]byte, 17), view, []uint32{3}) })
+
+	// The last source ends exactly at a block boundary, with an unaligned
+	// stride. A longer destination must fail before any block is written.
+	m = NewMatrixGF256(2, 513)
+	m.Data = m.Data[: 513+512 : 513+512]
+	m.Data[len(m.Data)-1] = 0xff
+	dst := make([]byte, 513)
+	OctVecMulAddRows(dst[:512], m, []uint32{1}, []byte{2})
+	if dst[511] != OctMul(0xff, 2) || dst[512] != 0 {
+		t.Fatal("wrong end of multiply-add on truncated view")
+	}
+	before := bytes.Clone(dst)
+	mustPanic("truncated mul view", func() { OctVecMulAddRows(dst, m, []uint32{1}, []byte{2}) })
+	if !bytes.Equal(dst, before) {
+		t.Fatal("multiply-add wrote to dst before checking the last row")
+	}
 }

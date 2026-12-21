@@ -13,6 +13,7 @@ type inactivateDecoder struct {
 	rowPos       []uint32
 
 	rowStarts []uint32
+	rowEnds   []uint32
 	rowCols   []uint32
 	colStarts []uint32
 	colRows   []uint32
@@ -22,11 +23,7 @@ type inactivateDecoder struct {
 	inactiveCols []uint32
 }
 
-func inactivateDecode(arena *matrixArena, lRows, lCols, pi uint32, entries upperMatrixEntries) (side uint32, pRows, pCols []uint32) {
-	if !entries.valid() {
-		panic("raptorq: upper matrix entries overflow")
-	}
-
+func inactivateDecode(arena *matrixArena, lRows, lCols, pi uint32, up *upperCSR, p *raptorParams) (side uint32, pRows, pCols []uint32) {
 	cols := lCols - pi
 	rows := lRows
 
@@ -35,16 +32,20 @@ func inactivateDecode(arena *matrixArena, lRows, lCols, pi uint32, entries upper
 		rows:   rows,
 		wasRow: arena.newBool(int(rows)),
 		wasCol: arena.newBool(int(cols)),
-		colCnt: arena.newU32(int(cols)),
-		rowCnt: arena.newU32(int(rows)),
-		rowXor: arena.newU32(int(rows)),
+		colCnt: up.colCnt,
+		rowCnt: arena.newU32Dirty(int(rows)),
+		rowXor: up.rowXor,
 		// append targets, written before any read
 		pRows:        arena.newU32Dirty(int(rows + pi))[:0],
 		pCols:        arena.newU32Dirty(int(cols + pi))[:0],
 		inactiveCols: arena.newU32Dirty(int(cols))[:0],
+
+		rowStarts: up.rowStarts,
+		rowEnds:   up.ltEnds,
+		rowCols:   up.cols,
 	}
 
-	dec.indexFromEntries(arena, entries)
+	dec.indexColumns(arena, p)
 
 	dec.sort(arena)
 	dec.loop(arena)
@@ -71,74 +72,87 @@ func inactivateDecode(arena *matrixArena, lRows, lCols, pi uint32, entries upper
 	return side, dec.pRows, dec.pCols
 }
 
-func (dec *inactivateDecoder) indexFromEntries(arena *matrixArena, entries upperMatrixEntries) {
-	eRows := entries.rows[:entries.n]
-	eCols := entries.cols[:entries.n]
+// indexColumns builds the column index of the cells left of the PI columns.
+// The rows of a column are listed as the cell-by-cell construction would
+// give them: first its LDPC rows (computed here, column i of LDPC1 has rows
+// b, b+a, b+2a mod S, an ident column its one row), then the encoding rows
+// in ascending order.
+func (dec *inactivateDecoder) indexColumns(arena *matrixArena, p *raptorParams) {
+	S, B := p._S, p._B
+	rowStarts, rowEnds, rowCnt, colCnt := dec.rowStarts, dec.rowEnds, dec.rowCnt, dec.colCnt
 
-	rowCnt := dec.rowCnt
-	colCnt := dec.colCnt
-	rowXor := dec.rowXor[:len(rowCnt)]
-	for i, row := range eRows {
-		col := eCols[i]
-		r, c := int(row), int(col)
-		if r >= len(rowCnt) || c >= len(colCnt) {
-			continue
-		}
-
-		colCnt[c]++
-		rowCnt[r]++
-		rowXor[r] ^= col
+	nonZero := uint32(0)
+	for r := range rowCnt {
+		c := rowEnds[r] - rowStarts[r]
+		rowCnt[r] = c
+		nonZero += c
 	}
 
-	// starts are fully written by the prefix sums, cols/rows arrays by the
-	// cursor scatter below, so all can start dirty
-	dec.rowStarts = arena.newU32Dirty(int(dec.rows + 1))
 	dec.colStarts = arena.newU32Dirty(int(dec.cols + 1))
+	dec.colRows = arena.newU32Dirty(int(nonZero))
+	cursor := arena.newU32Dirty(int(dec.cols))
+	colStarts, colRows := dec.colStarts, dec.colRows
 
 	offset := uint32(0)
-	for row := uint32(0); row < dec.rows; row++ {
-		dec.rowStarts[row] = offset
-		offset += rowCnt[row]
-	}
-	dec.rowStarts[dec.rows] = offset
-	nonZero := offset
+	aMod := uint32(1) % S
+	for c, a, b0 := uint32(0), uint32(1), uint32(0); c < B; c++ {
+		colStarts[c] = offset
+		pos := offset
+		colRows[pos] = b0
+		pos++
 
-	offset = 0
-	for col := uint32(0); col < dec.cols; col++ {
-		dec.colStarts[col] = offset
-		offset += colCnt[col]
-	}
-	dec.colStarts[dec.cols] = offset
-
-	dec.rowCols = arena.newU32Dirty(int(nonZero))
-	dec.colRows = arena.newU32Dirty(int(nonZero))
-
-	rowCursor := arena.newU32Dirty(int(dec.rows))
-	colCursor := arena.newU32Dirty(int(dec.cols))
-	copy(rowCursor, dec.rowStarts[:dec.rows])
-	copy(colCursor, dec.colStarts[:dec.cols])
-
-	rowCols := dec.rowCols
-	colRows := dec.colRows
-	for i, row := range eRows {
-		col := eCols[i]
-		r, c := int(row), int(col)
-		if r >= len(rowCursor) || c >= len(colCursor) {
-			continue
+		b1 := b0 + aMod
+		if b1 >= S {
+			b1 -= S
+		}
+		if b1 != b0 {
+			colRows[pos] = b1
+			pos++
 		}
 
-		rowPos := rowCursor[r]
-		rowCols[rowPos] = col
-		rowCursor[r] = rowPos + 1
+		b2 := b1 + aMod
+		if b2 >= S {
+			b2 -= S
+		}
+		if b2 != b0 && b2 != b1 {
+			colRows[pos] = b2
+			pos++
+		}
 
-		colPos := colCursor[c]
-		colRows[colPos] = row
-		colCursor[c] = colPos + 1
+		cursor[c] = pos
+		cnt := colCnt[c] + pos - offset
+		colCnt[c] = cnt
+		offset += cnt
+
+		b0++
+		if b0 == S {
+			b0 = 0
+			a++
+			aMod = a % S
+		}
+	}
+	for c := B; c < dec.cols; c++ {
+		colStarts[c] = offset
+		colRows[offset] = c - B
+		cursor[c] = offset + 1
+		cnt := colCnt[c] + 1
+		colCnt[c] = cnt
+		offset += cnt
+	}
+	colStarts[dec.cols] = offset
+
+	rowCols := dec.rowCols
+	for row := S; row < dec.rows; row++ {
+		for _, c := range rowCols[rowStarts[row]:rowEnds[row]] {
+			pos := cursor[c]
+			colRows[pos] = row
+			cursor[c] = pos + 1
+		}
 	}
 }
 
 func (dec *inactivateDecoder) rowColumns(row uint32) []uint32 {
-	return dec.rowCols[dec.rowStarts[row]:dec.rowStarts[row+1]]
+	return dec.rowCols[dec.rowStarts[row]:dec.rowEnds[row]]
 }
 
 func (dec *inactivateDecoder) columnRows(col uint32) []uint32 {

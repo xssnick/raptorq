@@ -2,6 +2,8 @@
 
 package discmath
 
+const hasVectorMul = true
+
 //go:noescape
 func OctVecAdd(x, y []byte)
 

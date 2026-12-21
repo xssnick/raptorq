@@ -6,9 +6,9 @@ import (
 	"testing"
 )
 
-// gaussJordan is the previous Gauss-Jordan implementation of
-// GaussianElimination, kept as the reference: the LU form must pick the same
-// pivots and produce the same solution rows.
+// gaussJordan is the Gauss-Jordan elimination LUFactor and LUSolve replaced,
+// kept as the reference: the LU form must pick the same pivots and produce
+// the same solution rows.
 func gaussJordan(a, d *MatrixGF256, rowPerm []uint32) (*MatrixGF256, error) {
 	rows := a.RowsNum()
 
@@ -62,7 +62,7 @@ func gaussJordan(a, d *MatrixGF256, rowPerm []uint32) (*MatrixGF256, error) {
 	return d, nil
 }
 
-func TestGaussianEliminationMatchesGaussJordan(t *testing.T) {
+func TestLUMatchesGaussJordan(t *testing.T) {
 	rnd := rand.New(rand.NewSource(11))
 	solved := 0
 	for iter := 0; iter < 2000; iter++ {
@@ -92,10 +92,20 @@ func TestGaussianEliminationMatchesGaussJordan(t *testing.T) {
 		a2 := &MatrixGF256{Rows: rows, Cols: cols, Data: append([]byte(nil), a.Data...)}
 		d2 := &MatrixGF256{Rows: rows, Cols: width, Data: append([]byte(nil), d.Data...)}
 
+		// a second right-hand side for the same system: one factorization
+		// must serve both
+		a3 := &MatrixGF256{Rows: rows, Cols: cols, Data: append([]byte(nil), a.Data...)}
+		d3 := NewMatrixGF256(rows, width)
+		rnd.Read(d3.Data)
+		d4 := &MatrixGF256{Rows: rows, Cols: width, Data: append([]byte(nil), d3.Data...)}
+
 		p1 := make([]uint32, rows)
 		p2 := make([]uint32, rows)
+		p3 := make([]uint32, rows)
+		scale := make([]byte, cols)
+		idx, muls := make([]uint32, 2*cols), make([]byte, cols)
 		r1, err1 := gaussJordan(a, d, p1)
-		r2, err2 := GaussianElimination(a2, d2, p2, make([]uint32, 2*cols), make([]byte, 2*cols))
+		err2 := LUFactor(a2, p2, scale)
 		if (err1 == nil) != (err2 == nil) {
 			t.Fatalf("iter %d: error mismatch %v vs %v", iter, err1, err2)
 		}
@@ -103,12 +113,27 @@ func TestGaussianEliminationMatchesGaussJordan(t *testing.T) {
 			continue
 		}
 		solved++
+
+		factored := append([]byte(nil), a2.Data...)
+		LUSolve(a2, d2, p2, scale, idx, muls)
+		LUSolve(a2, d4, p2, scale, idx, muls)
+		if !bytes.Equal(a2.Data, factored) {
+			t.Fatalf("iter %d: LUSolve changed the factorization", iter)
+		}
+
+		r3, err3 := gaussJordan(a3, d3, p3)
+		if err3 != nil {
+			t.Fatalf("iter %d: reference failed on the second right-hand side: %v", iter, err3)
+		}
 		for r := uint32(0); r < cols; r++ {
 			if p1[r] != p2[r] {
 				t.Fatalf("iter %d: pivot %d differs", iter, r)
 			}
-			if !bytes.Equal(r1.GetRow(p1[r]), r2.GetRow(p2[r])) {
+			if !bytes.Equal(r1.GetRow(p1[r]), d2.GetRow(p2[r])) {
 				t.Fatalf("iter %d: solution row %d differs", iter, r)
+			}
+			if !bytes.Equal(r3.GetRow(p3[r]), d4.GetRow(p2[r])) {
+				t.Fatalf("iter %d: solution row %d of the second right-hand side differs", iter, r)
 			}
 		}
 	}

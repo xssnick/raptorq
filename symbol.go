@@ -33,7 +33,9 @@ type symbol struct {
 
 type Symbol = symbol
 
-func splitToSymbols(symCount, symSz uint32, data []byte) []symbol {
+// splitToSymbols returns the source rows and their contiguous backing slice.
+// Its length is the input size and its capacity includes all zero padding.
+func splitToSymbols(symCount, symSz uint32, data []byte) ([]symbol, []byte) {
 	symbols := make([]symbol, symCount)
 	sym := make([]byte, symSz*symCount)
 	copy(sym, data) // the tail past len(data) stays zero padding
@@ -41,10 +43,12 @@ func splitToSymbols(symCount, symSz uint32, data []byte) []symbol {
 	for i := uint32(0); i < symCount; i++ {
 		offset := i * symSz
 		symbols[i] = symbol{
-			ID:   i,
-			Data: sym[offset : offset+symSz],
+			ID: i,
+			// An append to a source view must not overwrite a later source
+			// or a zero row before the first repair is generated.
+			Data: sym[offset : offset+symSz : offset+symSz],
 		}
 	}
 
-	return symbols
+	return symbols, sym[:len(data)]
 }
