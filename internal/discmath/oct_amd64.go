@@ -5,7 +5,11 @@ package discmath
 import "unsafe"
 
 var _Mul4bitPreCalc = calcOctMul4bitTable()
-var _HasAVX2 = detectAVX2()
+var hasVectorMul, hasAVX2 = detectSIMD()
+
+// HasAVX2 reports whether AVX2 instructions are available to the
+// payload kernels, including operating system support for YMM registers.
+func HasAVX2() bool { return hasAVX2 }
 
 func calcOctMul4bitTable() [256][32]uint8 {
 	var result [256][32]uint8
@@ -24,31 +28,38 @@ func cpuid(eaxArg, ecxArg uint32) (eax, ebx, ecx, edx uint32)
 //go:noescape
 func xgetbv() (eax, edx uint32)
 
-func detectAVX2() bool {
-	_, _, ecx1, _ := cpuid(1, 0)
+// The shuffle kernels need SSSE3 even for the last 16 bytes of an
+// AVX2 call. The operating system must also preserve XMM and YMM state.
+func detectSIMD() (ssse3, avx2 bool) {
+	last, _, _, _ := cpuid(0, 0)
+	if last < 1 {
+		return false, false
+	}
+	_, _, ecx, _ := cpuid(1, 0)
 	const (
+		shuffle = 1 << 9
 		osxsave = 1 << 27
 		avx     = 1 << 28
 	)
-	if ecx1&(osxsave|avx) != osxsave|avx {
-		return false
+	if ecx&shuffle == 0 {
+		return false, false
 	}
-
+	if last < 7 || ecx&(osxsave|avx) != osxsave|avx {
+		return true, false
+	}
 	xcr0, _ := xgetbv()
 	if xcr0&0x6 != 0x6 {
-		return false
+		return true, false
 	}
-
-	_, ebx7, _, _ := cpuid(7, 0)
-	const avx2 = 1 << 5
-	return ebx7&avx2 != 0
+	_, ebx, _, _ := cpuid(7, 0)
+	return true, ebx&(1<<5) != 0
 }
 
 //go:noescape
 func asmSSE2XORBlocks(x, y unsafe.Pointer, blocks int)
 
 //go:noescape
-func asmSSSE3MulAdd(x, y unsafe.Pointer, table unsafe.Pointer, blocks int)
+func asmMulAdd(x, y unsafe.Pointer, table unsafe.Pointer, blocks int)
 
 //go:noescape
 func asmSSSE3Mul(x unsafe.Pointer, table unsafe.Pointer, blocks int)
@@ -58,9 +69,30 @@ func asmAVX2XORBlocks(x, y unsafe.Pointer, blocks int)
 
 func OctVecAdd(x, y []byte) {
 	n := len(x)
+	if len(y) < n {
+		panic("discmath: source shorter than destination")
+	}
+
+	// Short coefficient rows need at most two unaligned word operations.
+	// For 8..15 bytes the first and last words overlap. Compute both
+	// results before storing so each overlapping byte is XORed only once.
+	if n == 16 {
+		d := (*[2]uint64)(unsafe.Pointer(&x[0]))
+		s := (*[2]uint64)(unsafe.Pointer(&y[0]))
+		d[0], d[1] = d[0]^s[0], d[1]^s[1]
+		return
+	}
+	if n >= 8 && n < 16 {
+		first := (*uint64)(unsafe.Pointer(&x[0]))
+		last := (*uint64)(unsafe.Pointer(&x[n-8]))
+		a := *first ^ *(*uint64)(unsafe.Pointer(&y[0]))
+		b := *last ^ *(*uint64)(unsafe.Pointer(&y[n-8]))
+		*first, *last = a, b
+		return
+	}
 
 	i := 0
-	if _HasAVX2 {
+	if hasAVX2 {
 		blocks := n / 32
 		if blocks > 0 {
 			asmAVX2XORBlocks(
@@ -98,6 +130,9 @@ func OctVecMul(vector []byte, multiplier uint8) {
 	}
 
 	blocks := n / 16
+	if !hasVectorMul {
+		blocks = 0
+	}
 	if blocks > 0 {
 		asmSSSE3Mul(
 			unsafe.Pointer(&vector[0]),
@@ -117,12 +152,18 @@ func OctVecMul(vector []byte, multiplier uint8) {
 
 func OctVecMulAdd(x, y []byte, multiplier uint8) {
 	n := len(x)
+	if len(y) < n {
+		panic("discmath: source shorter than destination")
+	}
 	if n == 0 {
 		return
 	}
 	blocks := n / 16
+	if !hasVectorMul {
+		blocks = 0
+	}
 	if blocks > 0 {
-		asmSSSE3MulAdd(
+		asmMulAdd(
 			unsafe.Pointer(&x[0]),
 			unsafe.Pointer(&y[0]),
 			unsafe.Pointer(&_Mul4bitPreCalc[multiplier][0]),

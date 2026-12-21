@@ -12,6 +12,9 @@ type RawParams struct {
 
 var errKTooBig = errors.New("k is too big")
 
+// a block whose L intermediate symbols take 4 GB or more
+var errBlockTooBig = errors.New("block is too big")
+
 // rawParamsIndex returns the index of the first ParamsTable row that holds at
 // least K symbols, or -1 when K is past the end of the table. KPadded is
 // strictly ascending, which Test_ParamsTableInvariants guards, so this is a

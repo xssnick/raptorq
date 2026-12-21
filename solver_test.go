@@ -272,6 +272,41 @@ func Test_DecodeIntoReuse(t *testing.T) {
 	}
 }
 
+func Test_GenSymbolInto(t *testing.T) {
+	str := make([]byte, 20000)
+	_, _ = rand.Read(str)
+
+	const symSz = 100
+	enc, err := NewRaptorQ(symSz).CreateEncoder(str)
+	if err != nil {
+		t.Fatal(err)
+	}
+	k := enc.BaseSymbolsNum()
+
+	if err = enc.GenSymbolInto(make([]byte, symSz-1), 0); err == nil {
+		t.Fatal("expected error for short dst")
+	}
+
+	// dst is longer than a symbol, its tail must stay untouched
+	dst := make([]byte, symSz+30)
+	for _, id := range []uint32{0, 1, k - 1, k, k + 1, k + 500, 1 << 24} {
+		for i := range dst {
+			dst[i] = 0xA5
+		}
+		if err = enc.GenSymbolInto(dst, id); err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(dst[:symSz], enc.GenSymbol(id)) {
+			t.Fatal("symbol", id, "differs from GenSymbol")
+		}
+		for _, v := range dst[symSz:] {
+			if v != 0xA5 {
+				t.Fatal("symbol", id, "was written past the symbol size")
+			}
+		}
+	}
+}
+
 func Benchmark_Decode80PercentFastRecovery(b *testing.B) {
 	str := make([]byte, 1<<20)
 	rand.Read(str)

@@ -1,8 +1,9 @@
 //go:build amd64 && !purego
 #include "textflag.h"
 
-// The SSE2/SSSE3 counterparts of oct_rows_arm64.s, see there. PSHUFB needs
-// SSSE3, which OctVecMulAdd already assumes.
+// AVX2 handles full blocks. SSE2 (SSSE3 for multiply-add) handles
+// remaining 16-byte chunks and CPUs without AVX2. The Go wrappers
+// handle the final bytes and CPUs without SSSE3 for multiply-add.
 
 // func octAddRowsAsm(dst, init, base *byte, stride, n int, idx *uint32, k int)
 // n is a positive multiple of 16. dst = init ^ row(idx[0]) ^ ... ^ row(idx[k-1])
@@ -19,6 +20,66 @@ TEXT ·octAddRowsAsm(SB), NOSPLIT, $0-56
     MOVQ  CX, R11
     ANDQ  $-128, R11              // R11 = end of the 128B blocks
 
+    // Each block stays in registers until all k rows have been added.
+    CMPB ·hasAVX2(SB), $0
+    JE add128
+    MOVQ CX, DX
+    ANDQ $-256, DX              // end of the 256B blocks
+avxAdd:
+    CMPQ AX, DX
+    JE avxEnd
+    TESTQ SI, SI
+    JE avxZero
+    VMOVDQU 0(SI)(AX*1), Y0
+    VMOVDQU 32(SI)(AX*1), Y1
+    VMOVDQU 64(SI)(AX*1), Y2
+    VMOVDQU 96(SI)(AX*1), Y3
+    VMOVDQU 128(SI)(AX*1), Y4
+    VMOVDQU 160(SI)(AX*1), Y5
+    VMOVDQU 192(SI)(AX*1), Y6
+    VMOVDQU 224(SI)(AX*1), Y7
+    JMP avxReady
+avxZero:
+    VPXOR Y0, Y0, Y0
+    VPXOR Y1, Y1, Y1
+    VPXOR Y2, Y2, Y2
+    VPXOR Y3, Y3, Y3
+    VPXOR Y4, Y4, Y4
+    VPXOR Y5, Y5, Y5
+    VPXOR Y6, Y6, Y6
+    VPXOR Y7, Y7, Y7
+avxReady:
+    XORQ R12, R12
+    TESTQ R10, R10
+    JZ avxStore
+avxLoop:
+    MOVL (R9)(R12*4), R13
+    IMULQ R8, R13
+    ADDQ BX, R13
+    VPXOR 0(R13)(AX*1), Y0, Y0
+    VPXOR 32(R13)(AX*1), Y1, Y1
+    VPXOR 64(R13)(AX*1), Y2, Y2
+    VPXOR 96(R13)(AX*1), Y3, Y3
+    VPXOR 128(R13)(AX*1), Y4, Y4
+    VPXOR 160(R13)(AX*1), Y5, Y5
+    VPXOR 192(R13)(AX*1), Y6, Y6
+    VPXOR 224(R13)(AX*1), Y7, Y7
+    INCQ R12
+    CMPQ R12, R10
+    JNE avxLoop
+avxStore:
+    VMOVDQU Y0, 0(DI)(AX*1)
+    VMOVDQU Y1, 32(DI)(AX*1)
+    VMOVDQU Y2, 64(DI)(AX*1)
+    VMOVDQU Y3, 96(DI)(AX*1)
+    VMOVDQU Y4, 128(DI)(AX*1)
+    VMOVDQU Y5, 160(DI)(AX*1)
+    VMOVDQU Y6, 192(DI)(AX*1)
+    VMOVDQU Y7, 224(DI)(AX*1)
+    ADDQ $256, AX
+    JMP avxAdd
+avxEnd:
+    VZEROUPPER
 add128:
     CMPQ  AX, R11
     JEQ   add16
@@ -110,6 +171,19 @@ store16:
 addDone:
     RET
 
+// Multiply 32 source bytes by the current row's coefficient and XOR the
+// products into acc. Both 128-bit lanes use the same low and high nibble
+// tables (Y12, Y13). Mask after the word shift to discard adjacent bits.
+#define MULADD32(off, acc) \
+    VMOVDQU off(R13)(AX*1), Y9; \
+    VPSRLW $4, Y9, Y10; \
+    VPAND Y14, Y9, Y9; \
+    VPAND Y14, Y10, Y10; \
+    VPSHUFB Y9, Y12, Y9; \
+    VPSHUFB Y10, Y13, Y10; \
+    VPXOR Y9, Y10, Y10; \
+    VPXOR Y10, acc, acc
+
 // func octMulAddRowsAsm(dst, base *byte, stride, n int, idx *uint32, muls *byte, k int)
 // n is a positive multiple of 16, k > 0.
 // dst ^= muls[0]*row(idx[0]) ^ ... ^ muls[k-1]*row(idx[k-1]), row(i) = base + i*stride
@@ -122,11 +196,91 @@ TEXT ·octMulAddRowsAsm(SB), NOSPLIT, $0-56
     MOVQ  muls+40(FP), SI
     MOVQ  k+48(FP), R10
     LEAQ  ·_Mul4bitPreCalc(SB), DX  // [256][32]: 16 low then 16 high nibble products
-    MOVOU ·rowsNibbleMask<>(SB), X14
     XORQ  AX, AX
-    MOVQ  CX, R11
-    ANDQ  $-64, R11               // R11 = end of the 64B blocks
 
+    CMPB ·hasAVX2(SB), $0
+    JE ssse3Mul
+    // Accumulate 256 bytes at a time so each source row address and
+    // table pair is loaded just once for all eight vectors.
+    VBROADCASTI128 ·rowsNibbleMask<>(SB), Y14
+    MOVQ CX, R11
+    ANDQ $-256, R11
+    CMPQ AX, R11
+    JE avxMulTail
+avxMul256:
+    VMOVDQU 0(DI)(AX*1), Y0
+    VMOVDQU 32(DI)(AX*1), Y1
+    VMOVDQU 64(DI)(AX*1), Y2
+    VMOVDQU 96(DI)(AX*1), Y3
+    VMOVDQU 128(DI)(AX*1), Y4
+    VMOVDQU 160(DI)(AX*1), Y5
+    VMOVDQU 192(DI)(AX*1), Y6
+    VMOVDQU 224(DI)(AX*1), Y7
+    XORQ R12, R12
+avxMsrc256:
+    MOVBQZX (SI)(R12*1), R13
+    SHLQ $5, R13
+    VBROADCASTI128 (DX)(R13*1), Y12
+    VBROADCASTI128 16(DX)(R13*1), Y13
+    MOVL (R9)(R12*4), R13
+    IMULQ R8, R13
+    ADDQ BX, R13
+    MULADD32(0, Y0)
+    MULADD32(32, Y1)
+    MULADD32(64, Y2)
+    MULADD32(96, Y3)
+    MULADD32(128, Y4)
+    MULADD32(160, Y5)
+    MULADD32(192, Y6)
+    MULADD32(224, Y7)
+    INCQ R12
+    CMPQ R12, R10
+    JNE avxMsrc256
+    VMOVDQU Y0, 0(DI)(AX*1)
+    VMOVDQU Y1, 32(DI)(AX*1)
+    VMOVDQU Y2, 64(DI)(AX*1)
+    VMOVDQU Y3, 96(DI)(AX*1)
+    VMOVDQU Y4, 128(DI)(AX*1)
+    VMOVDQU Y5, 160(DI)(AX*1)
+    VMOVDQU Y6, 192(DI)(AX*1)
+    VMOVDQU Y7, 224(DI)(AX*1)
+    ADDQ $256, AX
+    CMPQ AX, R11
+    JNE avxMul256
+avxMulTail:
+    MOVQ CX, R11
+    ANDQ $-64, R11
+avxMul64:
+    CMPQ AX, R11
+    JE avxMulDone
+    VMOVDQU 0(DI)(AX*1), Y0
+    VMOVDQU 32(DI)(AX*1), Y1
+    XORQ R12, R12
+avxMsrc64:
+    MOVBQZX (SI)(R12*1), R13
+    SHLQ $5, R13
+    VBROADCASTI128 (DX)(R13*1), Y12
+    VBROADCASTI128 16(DX)(R13*1), Y13
+    MOVL (R9)(R12*4), R13
+    IMULQ R8, R13
+    ADDQ BX, R13
+    MULADD32(0, Y0)
+    MULADD32(32, Y1)
+#undef MULADD32
+    INCQ R12
+    CMPQ R12, R10
+    JNE avxMsrc64
+    VMOVDQU Y0, 0(DI)(AX*1)
+    VMOVDQU Y1, 32(DI)(AX*1)
+    ADDQ $64, AX
+    JMP avxMul64
+avxMulDone:
+    VZEROUPPER
+    JMP mul16                     // the mask in X14 remains valid
+ssse3Mul:
+    MOVQ  CX, R11
+    ANDQ  $-64, R11
+    MOVOU ·rowsNibbleMask<>(SB), X14
 mul64:
     CMPQ  AX, R11
     JEQ   mul16
@@ -136,10 +290,10 @@ mul64:
     MOVOU 48(DI)(AX*1), X3
     XORQ  R12, R12
 msrc64:
-    MOVBQZX (SI)(R12*1), R14
-    SHLQ  $5, R14
-    MOVOU (DX)(R14*1), X12
-    MOVOU 16(DX)(R14*1), X13
+    MOVBQZX (SI)(R12*1), R13
+    SHLQ  $5, R13
+    MOVOU (DX)(R13*1), X12
+    MOVOU 16(DX)(R13*1), X13
     MOVL  (R9)(R12*4), R13
     IMULQ R8, R13
     ADDQ  BX, R13
@@ -203,10 +357,10 @@ mul16:
     MOVOU (DI)(AX*1), X0
     XORQ  R12, R12
 msrc16:
-    MOVBQZX (SI)(R12*1), R14
-    SHLQ  $5, R14
-    MOVOU (DX)(R14*1), X12
-    MOVOU 16(DX)(R14*1), X13
+    MOVBQZX (SI)(R12*1), R13
+    SHLQ  $5, R13
+    MOVOU (DX)(R13*1), X12
+    MOVOU 16(DX)(R13*1), X13
     MOVL  (R9)(R12*4), R13
     IMULQ R8, R13
     ADDQ  BX, R13
@@ -239,10 +393,76 @@ TEXT ·octHdpcStepAsm(SB), NOSPLIT, $0-40
     MOVQ  ua+16(FP), BX
     MOVQ  ub+24(FP), R8
     MOVQ  n+32(FP), CX
-    MOVOU ·rowsPoly<>(SB), X15
     XORQ  AX, AX
     MOVQ  CX, R11
     ANDQ  $-64, R11
+    CMPB ·hasAVX2(SB), $0
+    JE sse2Step
+    // Signed byte comparison against zero gives the reduction mask.
+    VPXOR Y12, Y12, Y12
+    VBROADCASTI128 ·rowsPoly<>(SB), Y15
+    TESTQ SI, SI
+    JZ avxZero
+avxVec:
+    CMPQ AX, R11
+    JE avxVecDone
+    VMOVDQU 0(DI)(AX*1), Y0
+    VPCMPGTB Y0, Y12, Y4
+    VPAND Y15, Y4, Y4
+    VPADDB Y0, Y0, Y0
+    VPXOR Y4, Y0, Y0
+    VPXOR 0(SI)(AX*1), Y0, Y0
+    VMOVDQU Y0, 0(DI)(AX*1)
+    VPXOR 0(BX)(AX*1), Y0, Y4
+    VMOVDQU Y4, 0(BX)(AX*1)
+    VPXOR 0(R8)(AX*1), Y0, Y4
+    VMOVDQU Y4, 0(R8)(AX*1)
+    VMOVDQU 32(DI)(AX*1), Y0
+    VPCMPGTB Y0, Y12, Y4
+    VPAND Y15, Y4, Y4
+    VPADDB Y0, Y0, Y0
+    VPXOR Y4, Y0, Y0
+    VPXOR 32(SI)(AX*1), Y0, Y0
+    VMOVDQU Y0, 32(DI)(AX*1)
+    VPXOR 32(BX)(AX*1), Y0, Y4
+    VMOVDQU Y4, 32(BX)(AX*1)
+    VPXOR 32(R8)(AX*1), Y0, Y4
+    VMOVDQU Y4, 32(R8)(AX*1)
+    ADDQ $64, AX
+    JMP avxVec
+avxVecDone:
+    VZEROUPPER
+    JMP vec16
+avxZero:
+    CMPQ AX, R11
+    JE avxZeroDone
+    VMOVDQU 0(DI)(AX*1), Y0
+    VPCMPGTB Y0, Y12, Y4
+    VPAND Y15, Y4, Y4
+    VPADDB Y0, Y0, Y0
+    VPXOR Y4, Y0, Y0
+    VMOVDQU Y0, 0(DI)(AX*1)
+    VPXOR 0(BX)(AX*1), Y0, Y4
+    VMOVDQU Y4, 0(BX)(AX*1)
+    VPXOR 0(R8)(AX*1), Y0, Y4
+    VMOVDQU Y4, 0(R8)(AX*1)
+    VMOVDQU 32(DI)(AX*1), Y0
+    VPCMPGTB Y0, Y12, Y4
+    VPAND Y15, Y4, Y4
+    VPADDB Y0, Y0, Y0
+    VPXOR Y4, Y0, Y0
+    VMOVDQU Y0, 32(DI)(AX*1)
+    VPXOR 32(BX)(AX*1), Y0, Y4
+    VMOVDQU Y4, 32(BX)(AX*1)
+    VPXOR 32(R8)(AX*1), Y0, Y4
+    VMOVDQU Y4, 32(R8)(AX*1)
+    ADDQ $64, AX
+    JMP avxZero
+avxZeroDone:
+    VZEROUPPER
+    JMP zero16
+sse2Step:
+    MOVOU ·rowsPoly<>(SB), X15
     TESTQ SI, SI
     JZ    zero64
 

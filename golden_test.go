@@ -214,6 +214,25 @@ func Benchmark_CreateEncoder1MB(b *testing.B) {
 	}
 }
 
+// Include the first repair so that each iteration builds a cold source plan.
+func Benchmark_CreateEncoder1MBCold(b *testing.B) {
+	data := make([]byte, 1<<20)
+	rand.New(rand.NewSource(1)).Read(data)
+	r := NewRaptorQ(768)
+
+	b.ReportAllocs()
+	b.SetBytes(int64(len(data)))
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		encoderPlans.reset()
+		enc, err := r.CreateEncoder(data)
+		if err != nil {
+			b.Fatal(err)
+		}
+		enc.GenSymbol(enc.BaseSymbolsNum())
+	}
+}
+
 func Benchmark_GenRepairSymbols1MB(b *testing.B) {
 	data := make([]byte, 1<<20)
 	rand.New(rand.NewSource(1)).Read(data)
@@ -230,6 +249,30 @@ func Benchmark_GenRepairSymbols1MB(b *testing.B) {
 	for i := 0; i < b.N; i++ {
 		for id := k; id < k+k/5; id++ {
 			enc.GenSymbol(id)
+		}
+	}
+}
+
+// Same as Benchmark_GenRepairSymbols1MB, but into a reused buffer.
+func Benchmark_GenRepairSymbolsInto1MB(b *testing.B) {
+	data := make([]byte, 1<<20)
+	rand.New(rand.NewSource(1)).Read(data)
+	r := NewRaptorQ(768)
+	enc, err := r.CreateEncoder(data)
+	if err != nil {
+		b.Fatal(err)
+	}
+	k := enc.BaseSymbolsNum()
+	dst := make([]byte, 768)
+
+	b.ReportAllocs()
+	b.SetBytes(int64(768 * k / 5))
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		for id := k; id < k+k/5; id++ {
+			if err = enc.GenSymbolInto(dst, id); err != nil {
+				b.Fatal(err)
+			}
 		}
 	}
 }

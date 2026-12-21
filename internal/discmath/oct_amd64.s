@@ -46,8 +46,8 @@ loop:
 done:
     RET
 
-// func asmSSSE3MulAdd(x, y unsafe.Pointer, table unsafe.Pointer, blocks int)
-TEXT ·asmSSSE3MulAdd(SB), NOSPLIT, $0-32
+// func asmMulAdd(x, y unsafe.Pointer, table unsafe.Pointer, blocks int)
+TEXT ·asmMulAdd(SB), NOSPLIT, $0-32
     // x -> AX (0(FP))
     // y -> BX (8(FP))
     // table -> CX (16(FP))
@@ -57,6 +57,82 @@ TEXT ·asmSSSE3MulAdd(SB), NOSPLIT, $0-32
     MOVQ table+16(FP), CX
     MOVQ blocks+24(FP), DX
 
+    // DX counts 16-byte blocks. Process eight, then two at a time.
+    // A single leftover block uses the SSSE3 loop below.
+    CMPB ·hasAVX2(SB), $0
+    JE ssse3MulAdd
+    CMPQ DX, $2
+    JL ssse3MulAdd
+    // VPSHUFB shuffles within each 128-bit lane.
+    VBROADCASTI128 (CX), Y0
+    VBROADCASTI128 16(CX), Y1
+    VBROADCASTI128 ·mask<>(SB), Y2
+    CMPQ DX, $8
+    JL avx32
+avx128:
+    VMOVDQU 0(BX), Y3
+    VPSRLW $4, Y3, Y4
+    VPAND Y2, Y3, Y3
+    VPAND Y2, Y4, Y4
+    VPSHUFB Y3, Y0, Y3
+    VPSHUFB Y4, Y1, Y4
+    VPXOR Y3, Y4, Y4
+    VPXOR 0(AX), Y4, Y4
+    VMOVDQU Y4, 0(AX)
+    VMOVDQU 32(BX), Y3
+    VPSRLW $4, Y3, Y4
+    VPAND Y2, Y3, Y3
+    VPAND Y2, Y4, Y4
+    VPSHUFB Y3, Y0, Y3
+    VPSHUFB Y4, Y1, Y4
+    VPXOR Y3, Y4, Y4
+    VPXOR 32(AX), Y4, Y4
+    VMOVDQU Y4, 32(AX)
+    VMOVDQU 64(BX), Y3
+    VPSRLW $4, Y3, Y4
+    VPAND Y2, Y3, Y3
+    VPAND Y2, Y4, Y4
+    VPSHUFB Y3, Y0, Y3
+    VPSHUFB Y4, Y1, Y4
+    VPXOR Y3, Y4, Y4
+    VPXOR 64(AX), Y4, Y4
+    VMOVDQU Y4, 64(AX)
+    VMOVDQU 96(BX), Y3
+    VPSRLW $4, Y3, Y4
+    VPAND Y2, Y3, Y3
+    VPAND Y2, Y4, Y4
+    VPSHUFB Y3, Y0, Y3
+    VPSHUFB Y4, Y1, Y4
+    VPXOR Y3, Y4, Y4
+    VPXOR 96(AX), Y4, Y4
+    VMOVDQU Y4, 96(AX)
+    ADDQ $128, AX
+    ADDQ $128, BX
+    SUBQ $8, DX
+    CMPQ DX, $8
+    JGE avx128
+    CMPQ DX, $2
+    JL avxFinished
+avx32:
+    VMOVDQU (BX), Y3
+    VPSRLW $4, Y3, Y4
+    VPAND Y2, Y3, Y3
+    VPAND Y2, Y4, Y4
+    VPSHUFB Y3, Y0, Y3
+    VPSHUFB Y4, Y1, Y4
+    VPXOR Y3, Y4, Y4
+    VPXOR (AX), Y4, Y4
+    VMOVDQU Y4, (AX)
+    ADDQ $32, AX
+    ADDQ $32, BX
+    SUBQ $2, DX
+    CMPQ DX, $2
+    JGE avx32
+avxFinished:
+    VZEROUPPER
+    TESTQ DX, DX
+    JE doneMulAdd
+ssse3MulAdd:
     MOVOU (CX), X0        // low table
     MOVOU 16(CX), X1      // high table
     MOVOU ·mask<>(SB), X2 // mask 0x0F
